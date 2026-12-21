@@ -136,9 +136,17 @@ def _render_sidebar() -> tuple[str, str, str, str]:
             help="Or set GROQ_API_KEY in a local .env file.",
         )
 
-    model_name = st.sidebar.text_input(
+    model_options = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    env_model = (os.getenv("GROQ_MODEL") or DEFAULT_GROQ_MODEL).strip()
+    if env_model and env_model not in model_options:
+        model_options.insert(0, env_model)
+    default_idx = model_options.index(env_model) if env_model in model_options else 0
+
+    model_name = st.sidebar.selectbox(
         "Groq Model",
-        value=os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+        options=model_options,
+        index=default_idx,
+        help="Switch models anytime if one hits Groq's free-tier rate limit.",
     )
 
     col1, col2 = st.sidebar.columns(2)
