@@ -318,15 +318,18 @@ def _submit_chat_prompt(session: ChatSession, prompt: str, api_key: str, model_n
 def _render_voice_and_photo_input(cust_id: str, api_key: str) -> Optional[str]:
     """Optional v2 inputs: voice-note transcription and handwritten order photo reader."""
     submitted_text: Optional[str] = None
+    nonce_key = f"media_nonce_{cust_id}"
+    nonce = st.session_state.setdefault(nonce_key, 0)
+
     with st.expander("🎙️ Voice Note or 📷 Photo Order (v2)", expanded=False):
         v_col, p_col = st.columns(2)
         with v_col:
             st.markdown("**🎙️ Voice Note Order**")
-            recorded = st.audio_input("Record voice note", key=f"mic_{cust_id}")
+            recorded = st.audio_input("Record voice note", key=f"mic_{cust_id}_{nonce}")
             uploaded_audio = st.file_uploader(
                 "Or upload audio",
                 type=["wav", "mp3", "m4a", "ogg", "webm"],
-                key=f"aud_{cust_id}",
+                key=f"aud_{cust_id}_{nonce}",
             )
             audio_src = recorded or uploaded_audio
             if st.button(
@@ -346,6 +349,7 @@ def _render_voice_and_photo_input(cust_id: str, api_key: str) -> Optional[str]:
                     if res.get("ok"):
                         st.info(f"Heard: *{res['text']}*")
                         submitted_text = res["text"]
+                        st.session_state[nonce_key] = nonce + 1
                     else:
                         st.error(res.get("error", "Could not transcribe voice note."))
 
@@ -354,7 +358,7 @@ def _render_voice_and_photo_input(cust_id: str, api_key: str) -> Optional[str]:
             photo = st.file_uploader(
                 "Upload order photo",
                 type=["png", "jpg", "jpeg", "webp"],
-                key=f"img_{cust_id}",
+                key=f"img_{cust_id}_{nonce}",
             )
             if photo is not None:
                 st.image(photo, width=200)
@@ -375,8 +379,19 @@ def _render_voice_and_photo_input(cust_id: str, api_key: str) -> Optional[str]:
                     if res.get("ok"):
                         st.info(f"Extracted:\n{res['text']}")
                         submitted_text = f"Order from handwritten photo:\n{res['text']}"
+                        st.session_state[nonce_key] = nonce + 1
                     else:
                         st.error(res.get("error", "Could not read photo."))
+
+        has_media = audio_src is not None or photo is not None
+        if st.button(
+            "🗑️ Clear Voice & Photo",
+            key=f"clear_media_{cust_id}",
+            disabled=not has_media,
+            width="stretch",
+        ):
+            st.session_state[nonce_key] = nonce + 1
+            st.rerun()
     return submitted_text
 
 
