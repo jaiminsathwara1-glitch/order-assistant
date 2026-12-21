@@ -9,9 +9,17 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from agent import ChatSession, DEFAULT_GROQ_MODEL, _execute_tool, run_turn
+from agent import (
+    ChatSession,
+    DEFAULT_GROQ_MODEL,
+    _execute_tool,
+    extract_order_from_photo,
+    run_turn,
+    transcribe_voice_note,
+)
 from db import get_connection, init_db, reset_db
 from erp_engine import (
+    get_low_stock_reorder_suggestions,
     get_tool_logs,
     list_customers,
     list_orders,
@@ -307,9 +315,75 @@ def _submit_chat_prompt(session: ChatSession, prompt: str, api_key: str, model_n
                     st.json(ev)
 
 
+def _render_voice_and_photo_input(cust_id: str, api_key: str) -> Optional[str]:
+    """Optional v2 inputs: voice-note transcription and handwritten order photo reader."""
+    submitted_text: Optional[str] = None
+    with st.expander("🎙️ Voice Note or 📷 Photo Order (v2)", expanded=False):
+        v_col, p_col = st.columns(2)
+        with v_col:
+            st.markdown("**🎙️ Voice Note Order**")
+            recorded = st.audio_input("Record voice note", key=f"mic_{cust_id}")
+            uploaded_audio = st.file_uploader(
+                "Or upload audio",
+                type=["wav", "mp3", "m4a", "ogg", "webm"],
+                key=f"aud_{cust_id}",
+            )
+            audio_src = recorded or uploaded_audio
+            if st.button(
+                "🎙️ Transcribe & Send",
+                key=f"send_voice_{cust_id}",
+                disabled=audio_src is None,
+                width="stretch",
+            ):
+                if audio_src is not None:
+                    with st.spinner("Transcribing voice note with Groq Whisper..."):
+                        res = transcribe_voice_note(
+                            audio_bytes=audio_src.getvalue(),
+                            filename=getattr(audio_src, "name", "voice.wav"),
+                            customer_id=cust_id,
+                            api_key=api_key,
+                        )
+                    if res.get("ok"):
+                        st.info(f"Heard: *{res['text']}*")
+                        submitted_text = res["text"]
+                    else:
+                        st.error(res.get("error", "Could not transcribe voice note."))
+
+        with p_col:
+            st.markdown("**📷 Handwritten Order Photo**")
+            photo = st.file_uploader(
+                "Upload order photo",
+                type=["png", "jpg", "jpeg", "webp"],
+                key=f"img_{cust_id}",
+            )
+            if photo is not None:
+                st.image(photo, width=200)
+            if st.button(
+                "📷 Read Photo & Send",
+                key=f"send_photo_{cust_id}",
+                disabled=photo is None,
+                width="stretch",
+            ):
+                if photo is not None:
+                    with st.spinner("Reading handwritten order with Groq Vision..."):
+                        res = extract_order_from_photo(
+                            image_bytes=photo.getvalue(),
+                            filename=getattr(photo, "name", "order_photo.jpg"),
+                            customer_id=cust_id,
+                            api_key=api_key,
+                        )
+                    if res.get("ok"):
+                        st.info(f"Extracted:\n{res['text']}")
+                        submitted_text = f"Order from handwritten photo:\n{res['text']}"
+                    else:
+                        st.error(res.get("error", "Could not read photo."))
+    return submitted_text
+
+
 def _render_chat_tab(
     cust_id: str,
     cust_name: str,
+    api_key: str,
 ) -> tuple[ChatSession, Optional[str], Any]:
     session = _get_or_create_session(cust_id, cust_name)
 
@@ -329,6 +403,10 @@ def _render_chat_tab(
         for idx, (label, text) in enumerate(sample_prompts):
             if s_cols[idx].button(label, key=f"sample_{cust_id}_{idx}", width="stretch"):
                 clicked_sample = text
+
+        media_prompt = _render_voice_and_photo_input(cust_id, api_key)
+        if media_prompt:
+            clicked_sample = media_prompt
 
         visible_msgs = [
             m for m in session.messages if m["role"] in ("user", "assistant") and m.get("content")
@@ -425,6 +503,8 @@ def _render_approval_tab() -> None:
                             st.error(res.get("error", "Rejection failed."))
 
     st.divider()
+    _render_reorder_suggestions_section("staff")
+    st.divider()
     st.subheader("📋 All Orders History")
     all_orders = list_orders()
     if not all_orders:
@@ -446,8 +526,46 @@ def _render_approval_tab() -> None:
         st.dataframe(summary_df, width="stretch", hide_index=True)
 
 
+def _render_reorder_suggestions_section(key_prefix: str) -> None:
+    st.markdown("#### ⚠️ Low-Stock Reorder Suggestions")
+    c_th, c_tg, _ = st.columns([1, 1, 3])
+    threshold = int(
+        c_th.number_input("Alert threshold (cases)", min_value=1, max_value=100, value=10, key=f"th_{key_prefix}")
+    )
+    target = int(
+        c_tg.number_input(
+            "Target stock (cases)",
+            min_value=threshold + 1,
+            max_value=500,
+            value=max(25, threshold + 5),
+            key=f"tg_{key_prefix}",
+        )
+    )
+    reorder_res = get_low_stock_reorder_suggestions(threshold_cases=threshold, target_cases=target)
+    suggestions = reorder_res.get("suggestions", [])
+    if not suggestions:
+        st.success(f"All products are above {threshold} cases.")
+    else:
+        r_df = pd.DataFrame(
+            [
+                {
+                    "Urgency": s["urgency"],
+                    "SKU": s["sku"],
+                    "Product": s["product_name"],
+                    "Current Stock": f"{s['stock_cases']:g} cs ({s['stock_pieces']} pcs)",
+                    "Reorder Qty": f"{s['suggested_reorder_cases']} cs ({s['suggested_reorder_pieces']} pcs)",
+                    "Est. Value": f"₹{s['estimated_restock_value']:,.2f}",
+                }
+                for s in suggestions
+            ]
+        )
+        st.dataframe(r_df, width="stretch", hide_index=True)
+
+
 def _render_erp_and_logs_tab() -> None:
     st.subheader("📦 Live ERP Tables & Audit Logs")
+    _render_reorder_suggestions_section("erp")
+    st.divider()
     with get_connection() as conn:
         prod_rows = [dict(r) for r in conn.execute("SELECT * FROM products ORDER BY sku").fetchall()]
         cust_rows = [dict(r) for r in conn.execute("SELECT * FROM customers ORDER BY id").fetchall()]
@@ -504,7 +622,7 @@ def main() -> None:
     )
 
     if view == "💬 Order Desk Chat":
-        session, clicked_sample, chat_col = _render_chat_tab(cust_id, cust_name)
+        session, clicked_sample, chat_col = _render_chat_tab(cust_id, cust_name, api_key)
         typed_prompt = st.chat_input(f"Message as {cust_name}...")
         active_prompt = typed_prompt or clicked_sample
         if active_prompt:

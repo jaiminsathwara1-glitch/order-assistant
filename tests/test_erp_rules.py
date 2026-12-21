@@ -13,6 +13,7 @@ from erp_engine import (
     build_order_draft,
     confirm_and_save_order,
     get_customer_account,
+    get_low_stock_reorder_suggestions,
     get_tool_logs,
     list_pending_orders,
     review_order,
@@ -239,3 +240,28 @@ def test_customer_data_isolation_and_search_aliases(db_path):
     # Tool calls were logged
     logs = get_tool_logs(db_path=db_path)
     assert len(logs) >= 4
+
+
+def test_low_stock_reorder_suggestions(db_path):
+    res = get_low_stock_reorder_suggestions(threshold_cases=10, target_cases=25, db_path=db_path)
+    assert res["ok"] is True
+    skus = [s["sku"] for s in res["suggestions"]]
+    # Seed stock: S06=0 cs (CRITICAL), S03=8 cs (MEDIUM), S08=10 cs (MEDIUM)
+    assert skus == ["S06", "S03", "S08"]
+    s06 = res["suggestions"][0]
+    assert s06["urgency"] == "CRITICAL"
+    assert s06["suggested_reorder_cases"] == 25
+    assert s06["suggested_reorder_pieces"] == 600
+
+    # After Mehta orders 5 cases of S08 (20 pcs left = 5 cs) and 6 cases of S03 -> S03 drops to 2 cs (HIGH)
+    confirm_and_save_order(
+        "C01",
+        [{"sku": "S03", "quantity": 6, "unit": "cases"}],
+        idempotency_key="s03-low",
+        db_path=db_path,
+    )
+    res2 = get_low_stock_reorder_suggestions(threshold_cases=10, target_cases=25, db_path=db_path)
+    s03 = next(s for s in res2["suggestions"] if s["sku"] == "S03")
+    assert s03["urgency"] == "HIGH"
+    assert s03["stock_cases"] == 2.0
+    assert s03["suggested_reorder_cases"] == 23

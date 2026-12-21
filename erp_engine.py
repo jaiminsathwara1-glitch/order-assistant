@@ -791,3 +791,67 @@ def review_order(
         db_path=db_path,
     )
     return res
+
+
+def get_low_stock_reorder_suggestions(
+    threshold_cases: int = 10,
+    target_cases: int = 25,
+    log_call: bool = False,
+    db_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Return deterministic reorder suggestions for products at or below threshold_cases."""
+    init_db(db_path)
+    if threshold_cases < 0 or target_cases <= threshold_cases:
+        return {
+            "ok": False,
+            "error": "target_cases must be greater than threshold_cases (>= 0).",
+        }
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM products ORDER BY sku").fetchall()
+
+    urgency_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}
+    suggestions: list[dict[str, Any]] = []
+    for r in rows:
+        ppc = int(r["pieces_per_case"])
+        stock_pcs = int(r["stock_pieces"])
+        stock_cases = round(stock_pcs / ppc, 2)
+        if stock_cases <= threshold_cases:
+            if stock_pcs == 0:
+                urgency = "CRITICAL"
+            elif stock_cases < 5:
+                urgency = "HIGH"
+            else:
+                urgency = "MEDIUM"
+            reorder_cases = max(1, target_cases - (stock_pcs // ppc))
+            reorder_pieces = reorder_cases * ppc
+            suggestions.append(
+                {
+                    "sku": r["sku"],
+                    "product_name": r["name"],
+                    "urgency": urgency,
+                    "stock_pieces": stock_pcs,
+                    "stock_cases": stock_cases,
+                    "pieces_per_case": ppc,
+                    "suggested_reorder_cases": reorder_cases,
+                    "suggested_reorder_pieces": reorder_pieces,
+                    "estimated_restock_value": round(reorder_pieces * float(r["price_per_piece"]), 2),
+                }
+            )
+
+    suggestions.sort(key=lambda s: (urgency_rank[s["urgency"]], s["stock_cases"], s["sku"]))
+    res = {
+        "ok": True,
+        "threshold_cases": threshold_cases,
+        "target_cases": target_cases,
+        "suggestions": suggestions,
+    }
+    if log_call:
+        log_tool_call(
+            "get_low_stock_reorder_suggestions",
+            {"threshold_cases": threshold_cases, "target_cases": target_cases},
+            res,
+            success=True,
+            db_path=db_path,
+        )
+    return res

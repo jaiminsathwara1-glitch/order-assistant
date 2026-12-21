@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 
-from agent import ChatSession, TOOLS_SCHEMA, _execute_tool, _extract_quick_replies, run_turn
+from PIL import Image
+
+from agent import (
+    ChatSession,
+    TOOLS_SCHEMA,
+    _execute_tool,
+    _extract_quick_replies,
+    extract_order_from_photo,
+    run_turn,
+    transcribe_voice_note,
+)
 from db import get_connection, reset_db
 from erp_engine import get_tool_logs
 
@@ -122,3 +133,42 @@ def test_extract_quick_replies_for_ambiguity_and_stock():
     assert _extract_quick_replies(stock_events, "Only 8 cases available.") == [
         "Send 8 cases of GlowWash Detergent 1 kg"
     ]
+
+
+def test_voice_and_photo_extraction_and_logging(tmp_path, monkeypatch):
+    db_path = tmp_path / "media_test.db"
+    reset_db(db_path)
+
+    class FakeTranscriptions:
+        def create(self, **kwargs):
+            assert kwargs["model"] == "whisper-large-v3-turbo"
+            return SimpleNamespace(text="4 case Sunrise Tea 250 g")
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            content = kwargs["messages"][0]["content"]
+            assert content[1]["type"] == "image_url"
+            assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="2 cases PureDrop Oil 5 L"))]
+            )
+
+    fake_client = SimpleNamespace(
+        audio=SimpleNamespace(transcriptions=FakeTranscriptions()),
+        chat=SimpleNamespace(completions=FakeCompletions()),
+    )
+    monkeypatch.setattr("agent._get_groq_client", lambda api_key=None: (fake_client, None))
+
+    v_res = transcribe_voice_note(b"RIFFfakewav", filename="order.wav", customer_id="C01", db_path=db_path)
+    assert v_res["ok"] is True
+    assert v_res["text"] == "4 case Sunrise Tea 250 g"
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 80), color="white").save(buf, format="PNG")
+    p_res = extract_order_from_photo(buf.getvalue(), filename="note.png", customer_id="C01", db_path=db_path)
+    assert p_res["ok"] is True
+    assert p_res["text"] == "2 cases PureDrop Oil 5 L"
+
+    logs = get_tool_logs(db_path=db_path)
+    tool_names = {l["tool_name"] for l in logs}
+    assert {"transcribe_voice_note", "extract_order_from_photo"}.issubset(tool_names)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import re
@@ -12,6 +14,7 @@ from typing import Any, Optional
 
 from dotenv import load_dotenv
 from groq import Groq
+from PIL import Image
 
 from erp_engine import (
     build_order_draft,
@@ -25,6 +28,8 @@ from erp_engine import (
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+DEFAULT_WHISPER_MODEL = "whisper-large-v3-turbo"
+DEFAULT_VISION_MODEL = "qwen/qwen3.8-27b"
 MAX_TOOL_ROUNDS = 8
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -473,3 +478,172 @@ def run_turn(
             "error": err_msg,
             "tool_events": tool_events,
         }
+
+
+def transcribe_voice_note(
+    audio_bytes: bytes,
+    filename: str = "voice.wav",
+    customer_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    db_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Transcribe an English/Hinglish voice note using Groq Whisper."""
+    if not audio_bytes:
+        return {"ok": False, "error": "Audio recording is empty."}
+
+    client, key_err = _get_groq_client(api_key=api_key)
+    if client is None:
+        log_tool_call(
+            "transcribe_voice_note",
+            {"filename": filename},
+            {"ok": False, "error": key_err},
+            customer_id=customer_id,
+            success=False,
+            db_path=db_path,
+        )
+        return {"ok": False, "error": key_err}
+
+    try:
+        resp = client.audio.transcriptions.create(
+            model=DEFAULT_WHISPER_MODEL,
+            file=(filename, audio_bytes),
+            prompt=(
+                "Sunrise Tea 250 g, Sunrise Tea 500 g, GlowWash Detergent 1 kg, "
+                "GlowWash Detergent 5 kg, Crispo Biscuit 100 g, Crispo Biscuit 250 g, "
+                "PureDrop Oil 1 L, PureDrop Oil 5 L, case, peti, pieces, chai, tel."
+            ),
+            temperature=0.0,
+        )
+        transcript = (getattr(resp, "text", None) or "").strip()
+        if not transcript:
+            res = {"ok": False, "error": "Could not hear any speech in the voice note."}
+            log_tool_call(
+                "transcribe_voice_note",
+                {"filename": filename},
+                res,
+                customer_id=customer_id,
+                success=False,
+                db_path=db_path,
+            )
+            return res
+
+        res = {"ok": True, "text": transcript, "model": DEFAULT_WHISPER_MODEL}
+        log_tool_call(
+            "transcribe_voice_note",
+            {"filename": filename, "bytes": len(audio_bytes)},
+            res,
+            customer_id=customer_id,
+            success=True,
+            db_path=db_path,
+        )
+        return res
+    except Exception as exc:
+        res = {"ok": False, "error": f"Voice transcription failed safely: {exc}"}
+        log_tool_call(
+            "transcribe_voice_note",
+            {"filename": filename},
+            res,
+            customer_id=customer_id,
+            success=False,
+            db_path=db_path,
+        )
+        return res
+
+
+def _prepare_jpeg_data_url(image_bytes: bytes, max_dim: int = 1600) -> str:
+    """Normalize and resize an uploaded image to a compact JPEG data URI."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        elif img.mode == "L":
+            img = img.convert("RGB")
+        img.thumbnail((max_dim, max_dim))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def extract_order_from_photo(
+    image_bytes: bytes,
+    filename: str = "order_photo.jpg",
+    customer_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    db_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Read text from a photo of a handwritten/printed order using Groq vision."""
+    if not image_bytes:
+        return {"ok": False, "error": "Image file is empty."}
+
+    client, key_err = _get_groq_client(api_key=api_key)
+    if client is None:
+        log_tool_call(
+            "extract_order_from_photo",
+            {"filename": filename},
+            {"ok": False, "error": key_err},
+            customer_id=customer_id,
+            success=False,
+            db_path=db_path,
+        )
+        return {"ok": False, "error": key_err}
+
+    vision_model = (model or DEFAULT_VISION_MODEL).strip()
+    try:
+        data_url = _prepare_jpeg_data_url(image_bytes)
+        response = client.chat.completions.create(
+            model=vision_model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Transcribe the handwritten or printed grocery/distribution order "
+                                "from this photo into clear order text (one item per line with quantity, "
+                                "unit like cases/peti/pieces, and product name/size). "
+                                "Do NOT guess missing sizes, do NOT calculate prices, and if illegible, say so."
+                            ),
+                        },
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            temperature=0.0,
+            max_tokens=1024,
+        )
+        extracted = _strip_think_tags(response.choices[0].message.content or "")
+        if not extracted:
+            res = {"ok": False, "error": "Could not extract any order text from the photo."}
+            log_tool_call(
+                "extract_order_from_photo",
+                {"filename": filename},
+                res,
+                customer_id=customer_id,
+                success=False,
+                db_path=db_path,
+            )
+            return res
+
+        res = {"ok": True, "text": extracted, "model": vision_model}
+        log_tool_call(
+            "extract_order_from_photo",
+            {"filename": filename, "bytes": len(image_bytes)},
+            res,
+            customer_id=customer_id,
+            success=True,
+            db_path=db_path,
+        )
+        return res
+    except Exception as exc:
+        res = {"ok": False, "error": f"Photo reading failed safely: {exc}"}
+        log_tool_call(
+            "extract_order_from_photo",
+            {"filename": filename},
+            res,
+            customer_id=customer_id,
+            success=False,
+            db_path=db_path,
+        )
+        return res

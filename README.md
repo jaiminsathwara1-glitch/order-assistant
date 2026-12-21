@@ -6,13 +6,14 @@ An AI-powered order intake assistant for a tea, detergent, biscuit, and cooking 
 
 ## How It Works
 
-1. **UI (`app.py`):** Streamlit app with a customer login dropdown, **Order Desk Chat** (pinned bottom chat bar, live **Current Order Draft** panel with **Confirm Order / Cancel Draft** buttons, clickable pack-size/stock quick replies), **Staff Approval Screen**, and **ERP Data & Tool Logs** viewer.
-2. **LLM Tool-Calling Agent (`agent.py`):** Parses messy English and Hinglish (`peti` = cases, `chai` = tea, `tel` = oil), asks for clarification when pack sizes are ambiguous (never guesses), refuses cross-customer data requests or fake discount overrides, and calls Python tools. **The LLM never performs math or applies business rules.**
+1. **UI (`app.py`):** Streamlit app with a customer login dropdown, **Order Desk Chat** (pinned bottom chat bar, live **Current Order Draft** panel with **Confirm Order / Cancel Draft** buttons, clickable pack-size/stock quick replies, plus **Voice Note & Photo Order** inputs), **Staff Approval Screen** (with **Low-Stock Reorder Suggestions**), and **ERP Data & Tool Logs** viewer.
+2. **LLM Tool-Calling Agent (`agent.py`):** Parses messy English and Hinglish (`peti` = cases, `chai` = tea, `tel` = oil), transcribes voice notes via Groq Whisper (`whisper-large-v3-turbo`), reads handwritten order photos via Groq Vision (`qwen/qwen3.8-27b`), asks for clarification when pack sizes are ambiguous (never guesses), refuses cross-customer data requests or fake discount overrides, and calls Python tools. **The LLM never performs math or applies business rules.**
 3. **Deterministic ERP Engine (`erp_engine.py`):** Executes all rules in Python:
    * **Pricing & Scheme:** `pieces × price_per_piece`, minus customer `%` discount (no GST), plus an extra **2% scheme** on any SKU with `>= 10` cases.
    * **Stock:** Rejects overselling and offers exact available stock.
    * **Rule Priority:** `oldest_unpaid_days > 45` → `On hold` (highest priority) → else `outstanding + total > credit_limit` → `Needs approval` → else `Confirmed`.
    * **Idempotency & Side Effects:** Orders use a unique `idempotency_key` so confirming twice never creates duplicate records. Only `Confirmed` or staff-`Approved` orders deduct stock and increase `outstanding` (staff approval re-checks live stock first). Every tool call and error is recorded in `tool_logs`.
+   * **Low-Stock Reorder Suggestions (v2):** Flags SKUs at or below the configurable case threshold (`CRITICAL` / `HIGH` / `MEDIUM`) with suggested reorder cases, pieces, and estimated restock value.
 4. **Database (`db.py`):** SQLite schema (`products`, `customers`, `orders`, `order_items`, `tool_logs`) seeded with the 8 products (`S01`–`S08`) and 3 customers (`C01`–`C03`), plus `reset_db()`.
 
 ---
@@ -57,7 +58,7 @@ streamlit run app.py
 
 ## Testing & Verification
 
-* **Automated Rules & Agent Unit Tests (one command, no LLM):** `pytest -v` — **13 / 13 tests passing** (`tests/test_erp_rules.py`, `tests/test_agent_unit.py`).
+* **Automated Rules & Agent Unit Tests (one command, no LLM):** `pytest -v` — **15 / 15 tests passing** (`tests/test_erp_rules.py`, `tests/test_agent_unit.py`).
 * **15 Live Conversation Scenarios (8 mandatory + 7 custom):** Documented in [`TEST_RESULTS.md`](TEST_RESULTS.md) (**15 / 15 verified PASS**).
 
 ---
@@ -65,7 +66,7 @@ streamlit run app.py
 ## What Doesn't Work Yet / Known Limitations
 
 * **Free-tier API rate limits:** Groq's free tier enforces `8,000 TPM` and `100 RPD` per model; rapid back-to-back test bursts can hit `429` rate limits (resolved during testing by pacing requests and switching from `openai/gpt-oss-20b` to `qwen/qwen3.8-27b`; any API failure is caught safely without saving partial orders).
-* **Optional extras not implemented:** Voice-note input, handwritten order photo parsing, and low-stock reorder suggestions were left out to keep the 8 core requirements reliable.
+* **Handwritten photo accuracy:** Very messy handwriting or blurry low-light photos can still need customer confirmation; the assistant always shows a draft before saving.
 * **Local SQLite storage:** Suitable for single-instance demos; multi-staff production deployment would require PostgreSQL and user authentication.
 
 ---
@@ -78,6 +79,6 @@ An AI coding assistant was used to scaffold the SQLite schema, Python business r
 
 ## What I Would Do Next
 
-1. Connect a **WhatsApp Business API** webhook so shopkeepers can message directly from WhatsApp.
-2. Add **voice-note transcription** (`whisper-large-v3-turbo` on Groq) and **handwritten order photo** extraction.
-3. Migrate SQLite to **PostgreSQL** with staff login roles and automated **low-stock / overdue payment alerts**.
+1. Connect a **WhatsApp Business API** webhook so shopkeepers can send text, voice notes, and order photos directly from WhatsApp.
+2. Add **multi-language Hinglish/regional audio tuning** and purchase-order export for low-stock reorders.
+3. Migrate SQLite to **PostgreSQL** with staff login roles and automated **overdue payment alerts**.
